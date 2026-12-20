@@ -39,6 +39,7 @@ export const markPaymentPaid = async (params: {
   stripeSessionId?: string | null;
   stripePaymentIntentId?: string | null;
   gatewayResponse?: Record<string, unknown>;
+  allowCancelledOrderNoop?: boolean;
 }): Promise<boolean> => {
   const {
     payment,
@@ -46,6 +47,7 @@ export const markPaymentPaid = async (params: {
     stripeSessionId,
     stripePaymentIntentId,
     gatewayResponse,
+    allowCancelledOrderNoop = false,
   } = params;
 
   if (payment.status === "paid" || payment.status === "refunded") {
@@ -68,6 +70,43 @@ export const markPaymentPaid = async (params: {
       );
 
       if (duplicatePaidPayment) {
+        return;
+      }
+
+      const order = await collections.orders.findOne(
+        {
+          _id: payment.orderId,
+          customerId: payment.customerId,
+        },
+        { session },
+      );
+
+      if (!order) {
+        throw new AppError("Order not found", 404);
+      }
+
+      if (order.orderStatus === "cancelled") {
+        if (!allowCancelledOrderNoop) {
+          throw new AppError("Order cannot be marked as paid", 400);
+        }
+        await collections.payments.updateOne(
+          { _id: payment._id, status: { $in: ["pending", "failed"] } },
+          {
+            $set: {
+              status: "failed",
+              ...(gatewayResponse && { gatewayResponse }),
+              updatedAt: now,
+            },
+          },
+          { session },
+        );
+        return;
+      }
+
+      if (!["pending", "failed"].includes(order.paymentStatus)) {
+        if (!allowCancelledOrderNoop) {
+          throw new AppError("Order cannot be marked as paid", 400);
+        }
         return;
       }
 
@@ -202,7 +241,10 @@ export const markPaymentFailed = async (
 const claimWebhookEvent = async (
   eventId: string,
   type: string,
-): Promise<ObjectId | null> => {
+): Promise<
+  | { claimedId: ObjectId; duplicateStatus?: undefined }
+  | { claimedId: null; duplicateStatus: "processing" | "processed" }
+> => {
   const claimId = new ObjectId();
   const now = new Date();
 
@@ -215,10 +257,14 @@ const claimWebhookEvent = async (
       createdAt: now,
       updatedAt: now,
     });
-    return claimId;
+    return { claimedId: claimId };
   } catch (error) {
     if (error instanceof MongoServerError && error.code === 11000) {
-      return null;
+      const existing = await collections.webhookEvents.findOne({ eventId });
+      return {
+        claimedId: null,
+        duplicateStatus: existing?.status ?? "processed",
+      };
     }
     throw error;
   }
@@ -595,8 +641,16 @@ export const handleStripeWebhook = async (
 
     const event = constructStripeWebhookEvent(req.body, signature);
 
-    claimedWebhookId = await claimWebhookEvent(event.id, event.type);
-    if (!claimedWebhookId) {
+    const claim = await claimWebhookEvent(event.id, event.type);
+    if (!claim.claimedId) {
+      if (claim.duplicateStatus === "processing") {
+        res.status(409).json({
+          success: false,
+          message: "Webhook event is currently being processed",
+        });
+        return;
+      }
+
       res.status(200).json({
         success: true,
         received: true,
@@ -604,6 +658,8 @@ export const handleStripeWebhook = async (
       });
       return;
     }
+
+    claimedWebhookId = claim.claimedId;
 
     switch (event.type) {
       case "checkout.session.completed":
@@ -617,7 +673,11 @@ export const handleStripeWebhook = async (
         const paymentId = checkoutSession.metadata?.paymentId;
         const payment = await collections.payments.findOne(
           paymentId && ObjectId.isValid(paymentId)
-            ? { _id: new ObjectId(paymentId), gateway: "stripe" }
+            ? {
+                _id: new ObjectId(paymentId),
+                stripeSessionId: checkoutSession.id,
+                gateway: "stripe",
+              }
             : { stripeSessionId: checkoutSession.id, gateway: "stripe" },
         );
 
@@ -633,6 +693,7 @@ export const handleStripeWebhook = async (
               string,
               unknown
             >,
+            allowCancelledOrderNoop: true,
           });
         }
         break;
@@ -645,7 +706,11 @@ export const handleStripeWebhook = async (
 
         await markPaymentFailed(
           paymentId && ObjectId.isValid(paymentId)
-            ? { _id: new ObjectId(paymentId), gateway: "stripe" }
+            ? {
+                _id: new ObjectId(paymentId),
+                stripeSessionId: checkoutSession.id,
+                gateway: "stripe",
+              }
             : { stripeSessionId: checkoutSession.id, gateway: "stripe" },
           checkoutSession as unknown as Record<string, unknown>,
         );
@@ -658,7 +723,14 @@ export const handleStripeWebhook = async (
 
         const payment = await collections.payments.findOne(
           paymentId && ObjectId.isValid(paymentId)
-            ? { _id: new ObjectId(paymentId), gateway: "stripe" }
+            ? {
+                _id: new ObjectId(paymentId),
+                gateway: "stripe",
+                $or: [
+                  { stripePaymentIntentId: paymentIntent.id },
+                  { stripePaymentIntentId: null },
+                ],
+              }
             : { stripePaymentIntentId: paymentIntent.id, gateway: "stripe" },
         );
 
@@ -668,6 +740,7 @@ export const handleStripeWebhook = async (
             stripeCustomerId: extractStripeId(paymentIntent.customer),
             stripePaymentIntentId: paymentIntent.id,
             gatewayResponse: paymentIntent as unknown as Record<string, unknown>,
+            allowCancelledOrderNoop: true,
           });
         }
         break;
@@ -679,7 +752,11 @@ export const handleStripeWebhook = async (
 
         await markPaymentFailed(
           paymentId && ObjectId.isValid(paymentId)
-            ? { _id: new ObjectId(paymentId), gateway: "stripe" }
+            ? {
+                _id: new ObjectId(paymentId),
+                stripePaymentIntentId: paymentIntent.id,
+                gateway: "stripe",
+              }
             : { stripePaymentIntentId: paymentIntent.id, gateway: "stripe" },
           paymentIntent as unknown as Record<string, unknown>,
         );

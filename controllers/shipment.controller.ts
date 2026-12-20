@@ -4,7 +4,10 @@ import { client } from "../config/db.js";
 import { collections } from "../config/collection.js";
 import { AuthenticatedRequest } from "../middlewares/auth.middleware.js";
 import { createCommission } from "../services/commission.service.js";
-import { syncParentOrderStatus } from "../services/order-status.service.js";
+import {
+  ensureOrderFulfillable,
+  syncParentOrderStatus,
+} from "../services/order-status.service.js";
 import type { Shipment, ShipmentStatus } from "../types/shipment.types.js";
 import { AppError } from "../utils/app-error.js";
 import { parseObjectId } from "../utils/object-id.js";
@@ -46,13 +49,7 @@ export const createShipment = async (
       throw new AppError("Shipment already exists", 409);
     }
 
-    const order = await collections.orders.findOne({
-      _id: subOrder.orderId,
-    });
-
-    if (!order) {
-      throw new AppError("Parent order not found", 404);
-    }
+    const order = await ensureOrderFulfillable(subOrder.orderId);
 
     const now = new Date();
 

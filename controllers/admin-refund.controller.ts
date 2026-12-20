@@ -134,46 +134,6 @@ export const getAdminRefundDetails = async (
   }
 };
 
-const markGatewayRefundFailed = async (
-  refund: Refund,
-  failureMessage: string,
-): Promise<Refund | null> => {
-  const failSession = client.startSession();
-  let failedRefund: Refund | null = null;
-
-  try {
-    await failSession.withTransaction(async () => {
-      const failNow = new Date();
-      failedRefund = await collections.refunds.findOneAndUpdate(
-        { _id: refund._id, status: "processing" },
-        {
-          $set: {
-            status: "failed",
-            failureReason: failureMessage,
-            updatedAt: failNow,
-          },
-        },
-        { returnDocument: "after", session: failSession },
-      );
-
-      if (!failedRefund) {
-        throw new AppError("Refund status could not be updated", 409);
-      }
-
-      await releaseReservedRefundAmount(
-        refund.paymentId,
-        refund.amount,
-        failNow,
-        failSession,
-      );
-    });
-  } finally {
-    await failSession.endSession();
-  }
-
-  return failedRefund;
-};
-
 const submitRefundToGateway = async (
   existingRefund: Refund,
   extraLockFields: Partial<Refund>,
@@ -217,68 +177,14 @@ const submitRefundToGateway = async (
     throw new AppError("Refund is already being processed", 409);
   }
 
+  let gatewayResult;
   try {
-    const gatewayResult = await createStripeRefund({
+    gatewayResult = await createStripeRefund({
       paymentIntentId: payment.stripePaymentIntentId,
       refundId: lockedRefund._id.toHexString(),
       refundTransactionId,
       amount: lockedRefund.amount,
       reason: lockedRefund.reason,
-    });
-
-    const gatewayStatus = (gatewayResult.status ?? "").trim().toLowerCase();
-
-    if (gatewayStatus === "succeeded") {
-      const completedRefund = await completeRefundRecord({
-        refundId: lockedRefund._id,
-        expectedStatuses: ["processing"],
-        gatewayRefundId: gatewayResult.id,
-      });
-
-      if (!completedRefund) {
-        throw new AppError("Refund status could not be finalized", 409);
-      }
-
-      sendResponse(res, 200, {
-        success: true,
-        message: "Refund approved and completed via Stripe",
-        data: completedRefund,
-      });
-      return;
-    }
-
-    if (gatewayStatus === "pending" || gatewayStatus === "requires_action") {
-      const updated = await collections.refunds.findOneAndUpdate(
-        { _id: lockedRefund._id, status: "processing" },
-        {
-          $set: {
-            gatewayRefundId: gatewayResult.id,
-            updatedAt: new Date(),
-          },
-        },
-        { returnDocument: "after" },
-      );
-
-      sendResponse(res, 200, {
-        success: true,
-        message:
-          "Refund approved and initiated with Stripe. Verify status before completion.",
-        data: updated,
-      });
-      return;
-    }
-
-    const failureMessage =
-      gatewayResult.failure_reason || "Stripe rejected the refund request";
-    const failedRefund = await markGatewayRefundFailed(
-      lockedRefund,
-      failureMessage,
-    );
-
-    sendResponse(res, 400, {
-      success: false,
-      message: failureMessage,
-      data: failedRefund,
     });
   } catch (gatewayError) {
     const failureMessage =
@@ -296,6 +202,75 @@ const submitRefundToGateway = async (
     );
     throw new AppError(failureMessage, 502);
   }
+
+  const gatewayStatus = (gatewayResult.status ?? "").trim().toLowerCase();
+
+  if (gatewayStatus === "succeeded") {
+    let completedRefund = await completeRefundRecord({
+      refundId: lockedRefund._id,
+      expectedStatuses: ["processing"],
+      gatewayRefundId: gatewayResult.id,
+    });
+
+    if (!completedRefund) {
+      const alreadyCompleted = await collections.refunds.findOne({
+        _id: lockedRefund._id,
+        status: "completed",
+      });
+      if (!alreadyCompleted) {
+        throw new AppError("Refund status could not be finalized", 409);
+      }
+      completedRefund = alreadyCompleted;
+    }
+
+    sendResponse(res, 200, {
+      success: true,
+      message: "Refund approved and completed via Stripe",
+      data: completedRefund,
+    });
+    return;
+  }
+
+  if (gatewayStatus === "pending" || gatewayStatus === "requires_action") {
+    const updated =
+      (await collections.refunds.findOneAndUpdate(
+        { _id: lockedRefund._id, status: "processing" },
+        {
+          $set: {
+            gatewayRefundId: gatewayResult.id,
+            updatedAt: new Date(),
+          },
+        },
+        { returnDocument: "after" },
+      )) ??
+      (await collections.refunds.findOne({ _id: lockedRefund._id }));
+
+    sendResponse(res, 200, {
+      success: true,
+      message:
+        updated?.status === "completed"
+          ? "Refund approved and completed via Stripe"
+          : "Refund approved and initiated with Stripe. Verify status before completion.",
+      data: updated,
+    });
+    return;
+  }
+
+  const failureMessage =
+    gatewayResult.failure_reason || "Stripe rejected the refund request";
+  const failedRefund =
+    (await failRefundRecord({
+      refundId: lockedRefund._id,
+      expectedStatuses: ["processing"],
+      failureReason: failureMessage,
+      gatewayRefundId: gatewayResult.id,
+    })) ?? (await collections.refunds.findOne({ _id: lockedRefund._id }));
+
+  sendResponse(res, 400, {
+    success: false,
+    message: failureMessage,
+    data: failedRefund,
+  });
 };
 
 export const updateRefundStatus = async (

@@ -124,7 +124,7 @@ Monetary amounts (prices, totals, discounts, commissions, refunds) are stored an
 - Validates required environment variables (`MONGODB_URI`, `FRONTEND_URL`) at startup in [config/env.ts](config/env.ts).
 
 ### 2. Authentication & Seller Onboarding (`config/auth.ts`)
-- Powered by Better Auth with `@better-auth/mongo-adapter` and `emailAndPassword` enabled.
+- Configured with Better Auth (`@better-auth/mongo-adapter` and `emailAndPassword` enabled) for session verification and profile updates (`auth.api.getSession`, `auth.api.updateUser`). Note: Better Auth HTTP auth endpoints (`/api/auth/*`) are not mounted in [index.ts](index.ts) (sessions are shared with the frontend/auth service via MongoDB + `BETTER_AUTH_SECRET`).
 - Custom `role` input validator allows only `"customer"` or `"seller"` on sign-up (blocking `"admin"` registration).
 - Additional user fields include `phone` (optional) and `sellerStatus` (`input: false`, automatically set by `databaseHooks.user.create.before` to `"pending"` for sellers and `"none"` for customers).
 - Protected endpoints verify sessions via `requireAuth`, enforce roles via `authorizeRoles(...)`, and enforce approved-store ownership on seller catalog routes via `requireApprovedSeller`.
@@ -270,12 +270,12 @@ Key unique and compound indexes enforce unique store slugs/sellers, category/pro
 | `GET` | `/api/admin/products` | Admin | List products pending review |
 | `PATCH` | `/api/admin/products/:id/approve` | Admin | Approve pending product |
 | `PATCH` | `/api/admin/products/:id/reject` | Admin | Reject pending product with reason |
-| `POST` | `/api/categories` | Admin | Create category (`name`, `slug`, `description`, `image`; auto-sets `isActive: true`) |
+| `POST` | `/api/categories` | Admin | Create category (`name`, `slug`, `description`, `image`, optional `parentId`; auto-sets `isActive: true`) |
 | `PATCH` | `/api/categories/:id` | Admin | Update category (prevents circular parents) |
 | `DELETE` | `/api/categories/:id` | Admin | Delete unused category |
 | `GET` | `/api/admin/categories` | Admin | List all categories (search, `isActive` filter, paginated) |
 | `GET` | `/api/admin/categories/:id` | Admin | Get single category details |
-| `POST` | `/api/admin/categories` | Admin | Create category (`name`, `slug`, `description`, `image`; auto-sets `isActive: true`) |
+| `POST` | `/api/admin/categories` | Admin | Create category (`name`, `slug`, `description`, `image`, optional `parentId`; auto-sets `isActive: true`) |
 | `PATCH` | `/api/admin/categories/:id` | Admin | Update category |
 | `DELETE` | `/api/admin/categories/:id` | Admin | Delete unused category |
 | `POST` | `/api/admin/coupons` | Admin | Create coupon |

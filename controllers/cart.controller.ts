@@ -40,13 +40,19 @@ export const addToCart = async (
       throw new AppError("Product is unavailable", 404);
     }
 
-    const store = await collections.stores.findOne({
-      _id: product.storeId,
-      status: "approved",
-    });
+    const [store, category] = await Promise.all([
+      collections.stores.findOne({
+        _id: product.storeId,
+        status: "approved",
+      }),
+      collections.categories.findOne({
+        _id: product.categoryId,
+        isActive: true,
+      }),
+    ]);
 
-    if (!store) {
-      throw new AppError("Seller store is unavailable", 404);
+    if (!store || !category) {
+      throw new AppError("Seller store or category is unavailable", 404);
     }
 
     if (!product._id) {
@@ -164,16 +170,22 @@ export const getCart = async (
           }),
         ]);
 
-        if (!product || !variant || variant.stock <= 0) {
+        if (!product || !variant || variant.stock < item.quantity) {
           return null;
         }
 
-        const store = await collections.stores.findOne({
-          _id: product.storeId,
-          status: "approved",
-        });
+        const [store, category] = await Promise.all([
+          collections.stores.findOne({
+            _id: product.storeId,
+            status: "approved",
+          }),
+          collections.categories.findOne({
+            _id: product.categoryId,
+            isActive: true,
+          }),
+        ]);
 
-        if (!store) {
+        if (!store || !category) {
           return null;
         }
 
@@ -270,13 +282,19 @@ export const updateCartItem = async (
       throw new AppError("Product is unavailable", 404);
     }
 
-    const store = await collections.stores.findOne({
-      _id: product.storeId,
-      status: "approved",
-    });
+    const [store, category] = await Promise.all([
+      collections.stores.findOne({
+        _id: product.storeId,
+        status: "approved",
+      }),
+      collections.categories.findOne({
+        _id: product.categoryId,
+        isActive: true,
+      }),
+    ]);
 
-    if (!store) {
-      throw new AppError("Seller store is unavailable", 404);
+    if (!store || !category) {
+      throw new AppError("Seller store or category is unavailable", 404);
     }
 
     await collections.carts.updateOne(

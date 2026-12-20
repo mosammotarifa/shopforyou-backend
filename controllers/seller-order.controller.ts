@@ -1,7 +1,10 @@
 import type { Request, Response, NextFunction } from "express";
 import { collections } from "../config/collection.js";
 import { AuthenticatedRequest } from "../middlewares/auth.middleware.js";
-import { syncParentOrderStatus } from "../services/order-status.service.js";
+import {
+  ensureOrderFulfillable,
+  syncParentOrderStatus,
+} from "../services/order-status.service.js";
 import { AppError } from "../utils/app-error.js";
 import { parseObjectId } from "../utils/object-id.js";
 
@@ -105,6 +108,8 @@ export const updateSellerOrderStatus = async (
     if (!order) {
       throw new AppError("Order not found", 404);
     }
+
+    await ensureOrderFulfillable(order.orderId);
 
     const nextStatuses = allowedTransitions[order.status] ?? [];
 

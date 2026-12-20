@@ -107,6 +107,7 @@ export const checkout = async (
         const variant = await collections.productVariants.findOne(
           {
             _id: cartItem.variantId,
+            productId: cartItem.productId,
             isActive: true,
             stock: { $gte: cartItem.quantity },
           },
@@ -129,16 +130,25 @@ export const checkout = async (
           throw new AppError("A product is no longer available", 400);
         }
 
-        const store = await collections.stores.findOne(
-          {
-            _id: product.storeId,
-            status: "approved",
-          },
-          { session },
-        );
+        const [store, category] = await Promise.all([
+          collections.stores.findOne(
+            {
+              _id: product.storeId,
+              status: "approved",
+            },
+            { session },
+          ),
+          collections.categories.findOne(
+            {
+              _id: product.categoryId,
+              isActive: true,
+            },
+            { session },
+          ),
+        ]);
 
-        if (!store) {
-          throw new AppError("A seller store is unavailable", 400);
+        if (!store || !category) {
+          throw new AppError("A seller store or category is unavailable", 400);
         }
 
         const unitPrice = variant.discountPrice ?? variant.price;
@@ -322,7 +332,9 @@ export const checkout = async (
           district: address.district,
           area: address.area,
           streetAddress: address.streetAddress,
-          postalCode: address.postalCode,
+          ...(address.postalCode !== undefined && {
+            postalCode: address.postalCode,
+          }),
         },
         paymentMethod,
         paymentStatus: "pending",
@@ -558,6 +570,36 @@ export const cancelMyOrder = async (
         },
         { session },
       );
+
+      const redemption = await collections.couponRedemptions.findOneAndDelete(
+        { orderId, customerId },
+        { session },
+      );
+
+      if (redemption) {
+        await Promise.all([
+          collections.coupons.updateOne(
+            { _id: redemption.couponId, usageCount: { $gt: 0 } },
+            {
+              $inc: { usageCount: -1 },
+              $set: { updatedAt: now },
+            },
+            { session },
+          ),
+          collections.couponUsages.updateOne(
+            {
+              couponId: redemption.couponId,
+              customerId,
+              usedCount: { $gt: 0 },
+            },
+            {
+              $inc: { usedCount: -1 },
+              $set: { updatedAt: now },
+            },
+            { session },
+          ),
+        ]);
+      }
     });
 
     res.status(200).json({

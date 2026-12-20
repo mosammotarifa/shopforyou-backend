@@ -405,20 +405,20 @@ export const getAllProducts = async (
 
     const priceFilter: Record<string, number> = {};
 
-    if (
-      typeof minPrice === "string" &&
-      minPrice.trim().length > 0 &&
-      Number.isFinite(Number(minPrice))
-    ) {
-      priceFilter.$gte = Number(minPrice);
+    if (typeof minPrice === "string" && minPrice.trim().length > 0) {
+      const parsedMin = Number(minPrice);
+      if (!Number.isFinite(parsedMin) || parsedMin < 0) {
+        throw new AppError("Invalid minimum price", 400);
+      }
+      priceFilter.$gte = parsedMin;
     }
 
-    if (
-      typeof maxPrice === "string" &&
-      maxPrice.trim().length > 0 &&
-      Number.isFinite(Number(maxPrice))
-    ) {
-      priceFilter.$lte = Number(maxPrice);
+    if (typeof maxPrice === "string" && maxPrice.trim().length > 0) {
+      const parsedMax = Number(maxPrice);
+      if (!Number.isFinite(parsedMax) || parsedMax < 0) {
+        throw new AppError("Invalid maximum price", 400);
+      }
+      priceFilter.$lte = parsedMax;
     }
 
     if (
@@ -429,11 +429,19 @@ export const getAllProducts = async (
       throw new AppError("Minimum price cannot exceed maximum price", 400);
     }
 
+    if (
+      typeof sort === "string" &&
+      sort.length > 0 &&
+      !["newest", "price-low", "price-high"].includes(sort)
+    ) {
+      throw new AppError("Invalid sort option", 400);
+    }
+
     const sortOption =
       sort === "price-low"
-        ? { minPrice: 1 as const }
+        ? { sortPrice: 1 as const, createdAt: -1 as const }
         : sort === "price-high"
-          ? { minPrice: -1 as const }
+          ? { sortPrice: -1 as const, createdAt: -1 as const }
           : { createdAt: -1 as const };
 
     const pipeline = [
@@ -464,8 +472,19 @@ export const getAllProducts = async (
       {
         $lookup: {
           from: "productVariants",
-          localField: "_id",
-          foreignField: "productId",
+          let: { pid: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$productId", "$$pid"] },
+                    { $eq: ["$isActive", true] },
+                  ],
+                },
+              },
+            },
+          ],
           as: "variants",
         },
       },
@@ -474,13 +493,7 @@ export const getAllProducts = async (
           minPrice: {
             $min: {
               $map: {
-                input: {
-                  $filter: {
-                    input: "$variants",
-                    as: "variant",
-                    cond: { $eq: ["$$variant.isActive", true] },
-                  },
-                },
+                input: "$variants",
                 as: "variant",
                 in: {
                   $ifNull: ["$$variant.discountPrice", "$$variant.price"],
@@ -491,12 +504,23 @@ export const getAllProducts = async (
         },
       },
       {
+        $addFields: {
+          sortPrice: {
+            $ifNull: [
+              "$minPrice",
+              sort === "price-high" ? -1 : Number.MAX_SAFE_INTEGER,
+            ],
+          },
+        },
+      },
+      {
         $match:
           Object.keys(priceFilter).length > 0
             ? { minPrice: priceFilter }
             : {},
       },
       { $sort: sortOption },
+      { $project: { sortPrice: 0 } },
       {
         $facet: {
           products: [

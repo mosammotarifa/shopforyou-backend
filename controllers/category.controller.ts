@@ -17,7 +17,7 @@ const toSlug = (raw: string, label: string): string => {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 
-  if (!slug) {
+  if (slug.length < 2) {
     throw new AppError(`Invalid category ${label}`, 400);
   }
 
@@ -250,11 +250,8 @@ export const updateCategory = async (
       updateData.name = name.trim();
     }
 
-    if (slug !== undefined || name !== undefined) {
-      const nextSlug =
-        slug !== undefined
-          ? toSlug(slug, "slug")
-          : toSlug(name as string, "name");
+    if (slug !== undefined) {
+      const nextSlug = toSlug(slug, "slug");
 
       const existingCategory = await collections.categories.findOne({
         slug: nextSlug,
@@ -298,6 +295,20 @@ export const updateCategory = async (
         await ensureNoParentCycle(categoryId, parentObjectId);
 
         updateData.parentId = parentObjectId;
+      }
+    } else if (isActive === true) {
+      const currentCategory = await collections.categories.findOne(
+        { _id: categoryId },
+        { projection: { parentId: 1 } }
+      );
+      if (currentCategory?.parentId) {
+        const activeParent = await collections.categories.findOne({
+          _id: currentCategory.parentId,
+          isActive: true,
+        });
+        if (!activeParent) {
+          throw new AppError("Cannot activate category while its parent is inactive", 400);
+        }
       }
     }
 
