@@ -14,6 +14,7 @@ import type { Refund } from "../types/refund.types.js";
 import type { Review } from "../types/review.types.js";
 import type { Shipment } from "../types/shipment.types.js";
 import type { Store } from "../types/store.types.js";
+import type { WebhookEvent } from "../types/webhook-event.types.js";
 import type { Wishlist } from "../types/wishlist.types.js";
 
 export const collections = {
@@ -87,5 +88,9 @@ export const collections = {
 
   get refunds() {
     return getDB().collection<Refund>("refunds");
+  },
+
+  get webhookEvents() {
+    return getDB().collection<WebhookEvent>("webhookEvents");
   },
 };

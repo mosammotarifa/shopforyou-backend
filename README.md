@@ -1,6 +1,6 @@
 # ShopForYou Backend
 
-Multi-vendor e-commerce REST API built with **Express 5**, **TypeScript** (NodeNext ESM), **MongoDB** (native driver with transactions & indexes), **Better Auth**, **Zod**, and **SSLCOMMERZ**.
+Multi-vendor e-commerce REST API built with **Express 5**, **TypeScript** (NodeNext ESM), **MongoDB** (native driver with transactions & indexes), **Better Auth**, **Zod**, and **Stripe**.
 
 ---
 
@@ -10,7 +10,7 @@ Multi-vendor e-commerce REST API built with **Express 5**, **TypeScript** (NodeN
 - **Database:** MongoDB (`mongodb ^7.10.0`) — database name `shopforyou`, transactional checkout, stock reservations, refunds, and commissions
 - **Authentication & Sessions:** Better Auth (`better-auth`, `@better-auth/mongo-adapter`)
 - **Validation:** Zod (`zod ^4.6.7`) via centralized request validation middleware (`body`, `params`, `query`)
-- **Payments & Refunds:** SSLCOMMERZ payment initiation, IPN/transaction validation, and gateway refund initiation/status verification
+- **Payments & Refunds:** Stripe (`stripe ^23.4.0`) Checkout Sessions, PaymentIntents, signed webhook verification, and gateway refunds
 
 ---
 
@@ -20,24 +20,30 @@ Multi-vendor e-commerce REST API built with **Express 5**, **TypeScript** (NodeN
 shopforyou-backend/
 ├── config/
 │   ├── auth.ts             # Better Auth configuration & role/sellerStatus hooks
-│   ├── collection.ts       # Typed MongoDB collection getters
+│   ├── collection.ts       # Typed MongoDB collection getters (19 collections)
 │   ├── db.ts               # MongoClient connection & getDB helper
 │   ├── env.ts              # Required environment validation & typed env exports
-│   └── indexes.ts          # MongoDB index creation on startup
-├── controllers/            # Route handlers grouped by domain & role
+│   ├── indexes.ts          # MongoDB index creation on startup
+│   └── stripe.ts           # Stripe SDK client initialization & guard
+├── controllers/            # 25 domain & role controllers
 ├── middlewares/
 │   ├── approved-seller.middleware.ts  # Ensures seller has an approved store (attaches req.store)
 │   ├── auth.middleware.ts             # Better Auth session verification (requireAuth)
 │   ├── error.middleware.ts            # 404 & unified AppError / JSON / BSON / 11000 error handler
 │   ├── role.middleware.ts             # Role guard (authorizeRoles)
 │   └── validate.middleware.ts         # Zod schema validator for body/params/query
-├── routes/                 # Express routers mounted in index.ts
-├── services/               # Coupon, commission, order-status sync, review rating, SSLCOMMERZ services
-├── tests/                  # Automated node:test suites
-├── types/                  # TypeScript domain interfaces
-├── utils/                  # api-response, app-error, dashboard-stats, object-id helpers
-├── validators/             # Zod validation schemas
-├── index.ts                # Express app setup, route mounting, DB/index init & server startup
+├── routes/                 # 26 Express routers mounted in index.ts
+├── services/               # 6 services (commission, coupon, order-status, refund, review, stripe)
+├── tests/
+│   └── hardening.test.ts   # Automated node:test suite (validation, permissions, error mapping)
+├── types/                  # 17 TypeScript domain definition files
+├── utils/
+│   ├── api-response.ts     # Standardized JSON response helper
+│   ├── app-error.ts        # Operational HTTP error class
+│   ├── dashboard-stats.ts  # Shared aggregation helpers for dashboards
+│   └── object-id.ts        # Shared ObjectId parsing & 400 validation helper
+├── validators/             # 20 Zod validation files (including common.validator.ts)
+├── index.ts                # Express app setup, 26 /api/* mounts, DB/index init & server startup
 ├── package.json
 └── tsconfig.json
 ```
@@ -57,22 +63,22 @@ FRONTEND_URL=http://localhost:3000
 BETTER_AUTH_SECRET=your-better-auth-secret
 BETTER_AUTH_URL=http://localhost:5000
 
-# SSLCOMMERZ
-SSLCOMMERZ_STORE_ID=your-store-id
-SSLCOMMERZ_STORE_PASSWORD=your-store-password
-SSLCOMMERZ_IS_LIVE=false
+# Stripe
+STRIPE_SECRET_KEY=sk_test_your_secret_key
+STRIPE_WEBHOOK_SECRET=whsec_your_webhook_secret
+STRIPE_CURRENCY=bdt
 ```
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `MONGODB_URI` | Yes | — | MongoDB connection string (`shopforyou` database) |
-| `FRONTEND_URL` | Yes | — | Allowed CORS origin & payment callback redirect base URL |
+| `FRONTEND_URL` | Yes | — | Allowed CORS origin & Stripe success/cancel redirect base URL |
 | `PORT` | No | `5000` | HTTP server port |
 | `BETTER_AUTH_SECRET` | Recommended | — | Secret used by Better Auth |
-| `BETTER_AUTH_URL` | No | `http://localhost:<PORT>` | Base backend URL for Better Auth & SSLCOMMERZ callback URLs |
-| `SSLCOMMERZ_STORE_ID` | For payments | `""` | SSLCOMMERZ store ID |
-| `SSLCOMMERZ_STORE_PASSWORD` | For payments | `""` | SSLCOMMERZ store password |
-| `SSLCOMMERZ_IS_LIVE` | No | `false` | `"true"` for live gateway, `"false"` for sandbox |
+| `BETTER_AUTH_URL` | No | `http://localhost:<PORT>` | Base backend URL for Better Auth |
+| `STRIPE_SECRET_KEY` | For payments | `""` | Stripe secret API key |
+| `STRIPE_WEBHOOK_SECRET` | For webhooks | `""` | Stripe webhook signing secret (`whsec_...`) |
+| `STRIPE_CURRENCY` | No | `bdt` | Three-letter lowercase Stripe currency code |
 
 ---
 
@@ -114,7 +120,7 @@ Monetary amounts (prices, totals, discounts, commissions, refunds) are stored an
 
 ### 1. TypeScript ESM & Unified App Entry
 - Configured as ESM (`"type": "module"`) with TypeScript `"module": "NodeNext"` and `"moduleResolution": "NodeNext"` (relative imports use `.js` extensions).
-- Combined Express configuration, middleware wiring, all 25 `/api/*` routers, error handlers, MongoDB connection, and index initialization into [index.ts](index.ts).
+- Combined Express configuration, middleware wiring, all 26 `/api/*` routers, error handlers, MongoDB connection, and index initialization into [index.ts](index.ts).
 - Validates required environment variables (`MONGODB_URI`, `FRONTEND_URL`) at startup in [config/env.ts](config/env.ts).
 
 ### 2. Authentication & Seller Onboarding (`config/auth.ts`)
@@ -126,7 +132,7 @@ Monetary amounts (prices, totals, discounts, commissions, refunds) are stored an
 ### 3. Storefront, Catalog & Categories
 - Sellers create a store (`status: "pending"`), which admins approve or reject transactionally (syncing `users.sellerStatus` alongside `stores.status`).
 - Approved sellers create products (`draft`), attach SKU-unique `productVariants` (price, optional `discountPrice`, stock), and submit them (`pending_review`) for admin approval (`active` / `rejected`) or soft-delete (`deleted`).
-- Categories support hierarchical `parentId` links with circular-parent prevention (`ensureNoParentCycle`) and active-only filtering.
+- Categories accept `name`, `slug` (normalized), `description`, `image`, and optional `parentId` from admins, automatically set `isActive: true`, support searchable/paginated admin listing (`GET /api/admin/categories`), enforce active parents + circular-parent prevention (`ensureNoParentCycle`), and block deletion (`DELETE`) when referenced by subcategories or non-deleted products.
 - Public product listing supports escaped regex `search` / `brand` matching, price range filtering, sorting, and filtering to `active` products inside `approved` stores and `active` categories.
 
 ### 4. Cart, Wishlist, Multi-Vendor Checkout & Order Lifecycle
@@ -142,20 +148,22 @@ Monetary amounts (prices, totals, discounts, commissions, refunds) are stored an
 - Inside checkout transactions, coupon validity, global `usageCount`, atomic per-customer counters (`couponUsages`), and per-order redemption records (`couponRedemptions`) are updated atomically.
 - Coupon discounts are split across seller `subOrders` using **largest-remainder allocation** (`distributeSubOrderDiscounts`) so seller discounts sum strictly to the parent order discount.
 
-### 6. Payments (`cod` & SSLCOMMERZ)
-- Supports both Cash on Delivery (`cod`) and `online` (`SSLCOMMERZ`) checkout orders.
-- Payment initiation validates order eligibility, prevents duplicate paid sessions, calls SSLCOMMERZ session API (with timeout & retry-safe pending rollback on failure), and stores the gateway session.
-- `success` and `ipn` endpoints verify transactions via SSLCOMMERZ's validation API (`VALID` / `VALIDATED`, matching `tran_id`, amount, and `BDT` currency), atomically mark payment + order `"paid"`, and persist `bankTransactionId` needed for gateway refunds.
+### 6. Payments (`cod` & Stripe)
+- Supports both Cash on Delivery (`cod`) and `online` (`Stripe`) checkout orders.
+- Payment initiation supports Stripe Checkout Sessions (`mode: "checkout"`, returning `sessionId` and `paymentUrl`) and PaymentIntents (`mode: "payment_intent"`, returning `paymentIntentId` and `clientSecret`), associating `stripeCustomerId`, `stripeSessionId`, and `stripePaymentIntentId` with both the `payment` and parent `order` records while preserving seller `subOrders`.
+- `/api/payments/webhook` uses `express.raw({ type: "application/json" })` mounted before `express.json()` in [index.ts](index.ts) so Stripe webhook signatures can be verified cleanly on `checkout.session.*` and `payment_intent.*` events.
+- Webhook processing deduplicates Stripe `event.id` via `webhookEvents` (`{ eventId }` unique index), prevents duplicate successful payments across retries/events, marks both payment and parent order `"paid"` or `"failed"` transactionally, and lets customers retry failed/expired online payments without recreating orders or altering seller `subOrders`.
+- Customers can also confirm a completed Checkout Session via `POST /api/payments/verify-session`.
 
 ### 7. Shipments & Seller Commissions
 - Sellers create shipments (`courierName`, unique `trackingNumber`, optional `trackingUrl`) and advance tracking (`processing` -> `shipped` -> `in_transit` -> `out_for_delivery` -> `delivered`).
-- Marking a shipment `"delivered"` atomically transitions the linked suborder to `"delivered"`, syncs parent `orderStatus`, and creates a `10%` (`1000` bps) commission record (`commission.service.ts`) in the same transaction.
-- Admins view platform commission summaries and manage commission payouts (`pending` -> `approved` / `cancelled` -> `paid`).
+- Marking a shipment `"delivered"` atomically transitions the linked suborder to `"delivered"`, syncs parent `orderStatus`, and creates a `10%` (`1000` bps) commission record (`commission.service.ts`) in the same transaction (`netAmount = grossAmount - discountAmount`, `commissionAmount = floor(netAmount * 1000 / 10000)`, `sellerEarning = netAmount - commissionAmount`).
+- **Manual Seller Payouts:** Seller payouts are handled **manually** by platform admins via `PATCH /api/admin/commissions/:id/status` (`pending` -> `approved` -> `paid`, or `cancelled` before payout), recording `approvedBy`/`approvedAt` and `paidBy`/`paidAt` audit fields while excluding `cancelled` commissions from active earnings totals.
 
-### 8. Two-Phase Refunds with SSLCOMMERZ
-- `payments` track both `refundedAmount` (completed) and `refundPendingAmount` (reserved) so customers cannot submit overlapping requests exceeding what they paid.
-- Customer refund requests atomically reserve `refundPendingAmount` and insert the `refund` (`"requested"`) inside a single transaction.
-- Admin rejection or gateway cancellation releases `refundPendingAmount`; admin approval generates a unique `refundTransactionId` before calling SSLCOMMERZ with `bankTransactionId`, records `gatewayRefundId`, and keeps funds reserved in `"processing"` until `verify` confirms SSLCOMMERZ status (`refunded` -> marks refund `"completed"`, updates `refundedAmount`, `payment.status`, and `order.paymentStatus` to `"partially_refunded"` or `"refunded"`).
+### 8. Two-Phase Refunds with Stripe
+- Supports both **full** and **partial** refunds (`type: "full" | "partial"`, optional `amount` in smallest currency units) with strict validation against `payment.amount - refundedAmount - refundPendingAmount`.
+- Customer refund requests atomically reserve `refundPendingAmount` and insert the `refund` (`"requested"`) inside a single transaction, preserving full refund history in `refunds` (`refundTransactionId`, `gatewayRefundId` unique partial indexes).
+- Admin rejection releases `refundPendingAmount`; admin approval initiates a Stripe refund using `payment.stripePaymentIntentId` and idempotency key `refundTransactionId`, immediately completing when Stripe returns `"succeeded"` or keeping `"processing"` until `verify` or Stripe refund webhooks (`refund.created`, `refund.updated`, `refund.failed`, `charge.refund.updated`, `charge.refunded`) finalize `refunds.status`, `payments.refundedAmount` / `payments.status`, and `orders.paymentStatus` (`"partially_refunded"` or `"refunded"`).
 
 ### 9. Verified-Purchase Reviews & Dashboards
 - Customers can submit one review per purchased product only after a suborder containing that product reaches `"delivered"`.
@@ -169,12 +177,12 @@ Monetary amounts (prices, totals, discounts, commissions, refunds) are stored an
 
 ## MongoDB Collections & Indexes
 
-Defined in [config/collection.ts](config/collection.ts) and initialized on startup by [config/indexes.ts](config/indexes.ts) across 18 collections:
+Defined in [config/collection.ts](config/collection.ts) and initialized on startup by [config/indexes.ts](config/indexes.ts) across 19 collections:
 - `user`, `addresses`, `stores`, `categories`, `products`, `productVariants`
 - `carts`, `wishlists`, `orders`, `subOrders`, `payments`, `shipments`
-- `reviews`, `coupons`, `couponRedemptions`, `couponUsages`, `commissions`, `refunds`
+- `reviews`, `coupons`, `couponRedemptions`, `couponUsages`, `commissions`, `refunds`, `webhookEvents`
 
-Key unique and compound indexes enforce unique store slugs/sellers, category/product slugs, variant SKUs, cart/wishlist per user, order numbers, unique payment `transactionId` / shipment `trackingNumber`, one review per `(userId, productId)`, coupon codes, unique `(couponId, customerId, orderId)` redemptions, atomic `(couponId, customerId)` usage counters, unique `subOrderId` commissions, and query/dashboard indexes.
+Key unique and compound indexes enforce unique store slugs/sellers, category/product slugs, variant SKUs, cart/wishlist per user, order numbers, unique payment `transactionId` / `stripeSessionId` / `stripePaymentIntentId`, unique `webhookEvents.eventId`, unique shipment `trackingNumber`, one review per `(userId, productId)`, coupon codes, unique `(couponId, customerId, orderId)` redemptions, atomic `(couponId, customerId)` usage counters, unique `subOrderId` commissions, and query/dashboard indexes.
 
 ---
 
@@ -220,13 +228,11 @@ Key unique and compound indexes enforce unique store slugs/sellers, category/pro
 ### Payments, Shipments, Refunds & Customer Dashboard
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
-| `POST` | `/api/payments/initiate` | Customer | Create SSLCOMMERZ payment session |
-| `GET` | `/api/payments` | Customer | List customer payment history |
+| `POST` | `/api/payments/initiate` | Customer | Create Stripe Checkout Session or PaymentIntent |
+| `POST` | `/api/payments/verify-session` | Customer | Verify a Stripe Checkout Session by `sessionId` |
+| `GET` | `/api/payments` | Customer | List customer payment history (paginated, status filter) |
 | `GET` | `/api/payments/:id` | Customer | Get payment status |
-| `POST` | `/api/payments/success` | Public Callback | SSLCOMMERZ success redirect & transaction validation |
-| `POST` | `/api/payments/fail` | Public Callback | SSLCOMMERZ failure callback |
-| `POST` | `/api/payments/cancel` | Public Callback | SSLCOMMERZ cancel callback |
-| `POST` | `/api/payments/ipn` | Public Callback | SSLCOMMERZ Instant Payment Notification verification |
+| `POST` | `/api/payments/webhook` | Public Webhook | Signed Stripe webhook listener (raw JSON body) |
 | `GET` | `/api/shipments/my-shipments` | Customer | List shipments for customer orders |
 | `GET` | `/api/shipments/:id` | Customer | Get shipment details |
 | `POST` | `/api/refunds` | Customer | Request full or partial refund for a paid order |
@@ -264,9 +270,14 @@ Key unique and compound indexes enforce unique store slugs/sellers, category/pro
 | `GET` | `/api/admin/products` | Admin | List products pending review |
 | `PATCH` | `/api/admin/products/:id/approve` | Admin | Approve pending product |
 | `PATCH` | `/api/admin/products/:id/reject` | Admin | Reject pending product with reason |
-| `POST` | `/api/categories` | Admin | Create category |
+| `POST` | `/api/categories` | Admin | Create category (`name`, `slug`, `description`, `image`; auto-sets `isActive: true`) |
 | `PATCH` | `/api/categories/:id` | Admin | Update category (prevents circular parents) |
-| `DELETE` | `/api/categories/:id` | Admin | Deactivate category |
+| `DELETE` | `/api/categories/:id` | Admin | Delete unused category |
+| `GET` | `/api/admin/categories` | Admin | List all categories (search, `isActive` filter, paginated) |
+| `GET` | `/api/admin/categories/:id` | Admin | Get single category details |
+| `POST` | `/api/admin/categories` | Admin | Create category (`name`, `slug`, `description`, `image`; auto-sets `isActive: true`) |
+| `PATCH` | `/api/admin/categories/:id` | Admin | Update category |
+| `DELETE` | `/api/admin/categories/:id` | Admin | Delete unused category |
 | `POST` | `/api/admin/coupons` | Admin | Create coupon |
 | `GET` | `/api/admin/coupons` | Admin | List coupons (paginated) |
 | `PATCH` | `/api/admin/coupons/:id` | Admin | Update coupon |
@@ -281,8 +292,8 @@ Key unique and compound indexes enforce unique store slugs/sellers, category/pro
 | `GET` | `/api/admin/refunds` | Admin | List refund requests (filtered & paginated) |
 | `GET` | `/api/admin/refunds/:id` | Admin | Get refund with linked order & payment details |
 | `PATCH` | `/api/admin/refunds/:id/status` | Admin | Review refund (`approved`, `rejected`, `completed`, `failed`) |
-| `POST` | `/api/admin/refunds/:id/process` | Admin | Initiate/retry SSLCOMMERZ refund request |
-| `POST` | `/api/admin/refunds/:id/verify` | Admin | Verify refund status with SSLCOMMERZ & finalize balances |
+| `POST` | `/api/admin/refunds/:id/process` | Admin | Initiate/retry Stripe refund request |
+| `POST` | `/api/admin/refunds/:id/verify` | Admin | Verify Stripe refund status & finalize balances |
 | `GET` | `/api/admin/dashboard` | Admin | Platform-wide admin dashboard statistics (`/` and `/stats`) |
 
 ---
@@ -305,4 +316,4 @@ Errors are normalized by `middlewares/error.middleware.ts`:
 - `403` — Unauthorized role or unapproved seller store
 - `404` — Resource or route not found
 - `409` — Duplicate key conflict (`11000` -> `409`) or concurrent state conflict
-- `502` — External SSLCOMMERZ gateway failure or invalid gateway response
+- `502` — External Stripe gateway failure or invalid gateway response

@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { MongoServerError, ObjectId } from "mongodb";
+import Stripe from "stripe";
 
 import { validate } from "../middlewares/validate.middleware.js";
 import { errorHandler, notFoundHandler } from "../middlewares/error.middleware.js";
@@ -33,20 +34,41 @@ import {
   productReviewsParamSchema,
   productSummaryParamSchema,
 } from "../validators/review.validator.js";
-import { refundQuerySchema } from "../validators/refund.validator.js";
+import {
+  refundQuerySchema,
+  requestRefundSchema,
+} from "../validators/refund.validator.js";
 import { sellerCommissionQuerySchema } from "../validators/admin-commission.validator.js";
 import { updateShipmentStatusSchema } from "../validators/shipment.validator.js";
+import {
+  adminCategoryQuerySchema,
+  categoryIdSchema,
+  createCategorySchema,
+  updateCategorySchema,
+} from "../validators/category.validator.js";
+import {
+  initiatePaymentSchema,
+  paymentIdSchema,
+  paymentQuerySchema,
+  verifyStripeSessionSchema,
+} from "../validators/payment.validator.js";
 
 const VALID_ID = "507f1f77bcf86cd799439011";
 
 const buildTestServer = async (): Promise<{ server: Server; baseUrl: string }> => {
   process.env.MONGODB_URI ??= "mongodb://127.0.0.1:27017/shopforyou-test";
   process.env.FRONTEND_URL ??= "http://localhost:3000";
+  process.env.STRIPE_SECRET_KEY ??= "sk_test_mock_key_for_unit_tests";
+  process.env.STRIPE_WEBHOOK_SECRET ??= "whsec_test_secret_for_unit_tests";
   const { requireApprovedSeller } = await import(
     "../middlewares/approved-seller.middleware.js"
   );
+  const { constructStripeWebhookEvent } = await import(
+    "../services/stripe.service.js"
+  );
 
   const app = express();
+  app.use("/api/payments/webhook", express.raw({ type: "application/json" }));
   app.use(express.json());
 
   // Fake authenticated user injector for permission tests
@@ -117,6 +139,9 @@ const buildTestServer = async (): Promise<{ server: Server; baseUrl: string }> =
       res.json({ success: true, validated: res.locals.validated });
     }
   );
+  app.post("/refunds", validate(requestRefundSchema), (req, res) => {
+    res.status(201).json({ success: true, body: req.body });
+  });
   app.get("/refunds", validate(refundQuerySchema), (_req, res) => {
     res.json({ success: true, validated: res.locals.validated });
   });
@@ -149,6 +174,56 @@ const buildTestServer = async (): Promise<{ server: Server; baseUrl: string }> =
       res.json({ success: true });
     }
   );
+  app.get(
+    "/admin/categories",
+    validate(adminCategoryQuerySchema),
+    (_req, res) => {
+      res.json({ success: true, validated: res.locals.validated });
+    }
+  );
+  app.get("/admin/categories/:id", validate(categoryIdSchema), (_req, res) => {
+    res.json({ success: true });
+  });
+  app.post("/admin/categories", validate(createCategorySchema), (req, res) => {
+    res.status(201).json({ success: true, body: req.body });
+  });
+  app.patch(
+    "/admin/categories/:id",
+    validate(updateCategorySchema),
+    (req, res) => {
+      res.json({ success: true, body: req.body });
+    }
+  );
+  app.delete("/admin/categories/:id", validate(categoryIdSchema), (_req, res) => {
+    res.json({ success: true });
+  });
+  app.post("/payments/initiate", validate(initiatePaymentSchema), (req, res) => {
+    res.json({ success: true, body: req.body });
+  });
+  app.post(
+    "/payments/verify-session",
+    validate(verifyStripeSessionSchema),
+    (req, res) => {
+      res.json({ success: true, body: req.body });
+    }
+  );
+  app.get("/payments", validate(paymentQuerySchema), (_req, res) => {
+    res.json({ success: true, validated: res.locals.validated });
+  });
+  app.get("/payments/:id", validate(paymentIdSchema), (_req, res) => {
+    res.json({ success: true });
+  });
+  app.post("/api/payments/webhook", (req, res) => {
+    const signature = req.headers["stripe-signature"];
+    if (typeof signature !== "string" || signature.length === 0) {
+      throw new AppError("Missing Stripe signature header", 400);
+    }
+    if (!Buffer.isBuffer(req.body)) {
+      throw new AppError("Raw request body is required for Stripe webhook", 400);
+    }
+    const event = constructStripeWebhookEvent(req.body, signature);
+    res.json({ success: true, eventType: event.type });
+  });
 
   // Permission routes
   app.get("/perm/customer", authorizeRoles("customer"), (_req, res) => {
@@ -304,6 +379,149 @@ describe("API validation, permissions, and error hardening", () => {
       `${baseUrl}/reviews/product/${VALID_ID}/summary`
     );
     assert.equal(validSummary.status, 200);
+
+    const missingCategoryFields = await fetch(`${baseUrl}/admin/categories`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Electronics" }),
+    });
+    assert.equal(missingCategoryFields.status, 400);
+
+    const validCategoryCreate = await fetch(`${baseUrl}/admin/categories`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Electronics",
+        slug: "Electronics & Gadgets",
+        description: "Phones, laptops, and audio gear",
+        image: "https://example.com/cat.png",
+      }),
+    });
+    assert.equal(validCategoryCreate.status, 201);
+    const createdCatJson = (await validCategoryCreate.json()) as {
+      body: { slug: string };
+    };
+    assert.equal(createdCatJson.body.slug, "electronics-gadgets");
+
+    const invalidCategoryQuery = await fetch(
+      `${baseUrl}/admin/categories?isActive=maybe`
+    );
+    assert.equal(invalidCategoryQuery.status, 400);
+
+    const invalidCategoryIdDelete = await fetch(
+      `${baseUrl}/admin/categories/bad-id`,
+      { method: "DELETE" }
+    );
+    assert.equal(invalidCategoryIdDelete.status, 400);
+
+    const badPaymentOrder = await fetch(`${baseUrl}/payments/initiate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: "bad-id" }),
+    });
+    assert.equal(badPaymentOrder.status, 400);
+
+    const validPaymentInitiate = await fetch(`${baseUrl}/payments/initiate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: VALID_ID }),
+    });
+    assert.equal(validPaymentInitiate.status, 200);
+    const payInitJson = (await validPaymentInitiate.json()) as {
+      body: { mode: string };
+    };
+    assert.equal(payInitJson.body.mode, "checkout");
+
+    const badVerifySession = await fetch(`${baseUrl}/payments/verify-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "" }),
+    });
+    assert.equal(badVerifySession.status, 400);
+
+    const partialWithoutAmount = await fetch(`${baseUrl}/refunds`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orderId: VALID_ID,
+        type: "partial",
+        reason: "Defective item arrived",
+      }),
+    });
+    assert.equal(partialWithoutAmount.status, 400);
+
+    const negativeRefundAmount = await fetch(`${baseUrl}/refunds`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orderId: VALID_ID,
+        type: "partial",
+        amount: -500,
+        reason: "Defective item arrived",
+      }),
+    });
+    assert.equal(negativeRefundAmount.status, 400);
+
+    const validPartialRefund = await fetch(`${baseUrl}/refunds`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orderId: VALID_ID,
+        type: "partial",
+        amount: 2500,
+        reason: "One item was damaged",
+      }),
+    });
+    assert.equal(validPartialRefund.status, 201);
+
+    const badPaymentQuery = await fetch(`${baseUrl}/payments?status=unknown`);
+    assert.equal(badPaymentQuery.status, 400);
+  });
+
+  it("verifies raw body Stripe webhook signatures", async () => {
+    const payload = JSON.stringify({
+      id: "evt_test_123",
+      object: "event",
+      type: "checkout.session.completed",
+      data: { object: { id: "cs_test_123" } },
+    });
+
+    const missingSig = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+    });
+    assert.equal(missingSig.status, 400);
+
+    const invalidSig = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "t=123,v1=invalid",
+      },
+      body: payload,
+    });
+    assert.equal(invalidSig.status, 400);
+
+    const validHeader = Stripe.webhooks.generateTestHeaderString({
+      payload,
+      secret: "whsec_test_secret_for_unit_tests",
+    });
+    const validWebhook = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": validHeader,
+      },
+      body: payload,
+    });
+    assert.equal(validWebhook.status, 200);
+    const webhookJson = (await validWebhook.json()) as {
+      success: boolean;
+      eventType: string;
+    };
+    assert.equal(webhookJson.success, true);
+    assert.equal(webhookJson.eventType, "checkout.session.completed");
   });
 
   it("enforces role and approved-seller permissions", async () => {

@@ -1,19 +1,24 @@
 import { Request, Response, NextFunction } from "express";
-import { ObjectId } from "mongodb";
+import { Filter, ObjectId } from "mongodb";
 import { collections } from "../config/collection.js";
+import type { AuthenticatedRequest } from "../middlewares/auth.middleware.js";
+import type { Category } from "../types/category.types.js";
 import { AppError } from "../utils/app-error.js";
 import { sendResponse } from "../utils/api-response.js";
 import { parseObjectId } from "../utils/object-id.js";
 
-const toSlug = (name: string): string => {
-  const slug = name
+const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const toSlug = (raw: string, label: string): string => {
+  const slug = raw
     .toLowerCase()
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 
   if (!slug) {
-    throw new AppError("Invalid category name", 400);
+    throw new AppError(`Invalid category ${label}`, 400);
   }
 
   return slug;
@@ -29,7 +34,10 @@ const ensureNoParentCycle = async (
   while (currentId) {
     const hex = currentId.toHexString();
     if (visited.has(hex)) {
-      throw new AppError("Circular parent category relationship is not allowed", 400);
+      throw new AppError(
+        "Circular parent category relationship is not allowed",
+        400
+      );
     }
     visited.add(hex);
 
@@ -48,16 +56,20 @@ export const createCategory = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { name, description, image, parentId } = req.body as {
+    const adminId = (req as Partial<AuthenticatedRequest>).user?.id;
+    const { name, slug, description, image, parentId } = req.body as {
       name: string;
-      description?: string;
-      image?: string;
+      slug: string;
+      description: string;
+      image: string;
       parentId?: string;
     };
 
-    const slug = toSlug(name);
+    const normalizedSlug = toSlug(slug, "slug");
 
-    const existingCategory = await collections.categories.findOne({ slug });
+    const existingCategory = await collections.categories.findOne({
+      slug: normalizedSlug,
+    });
 
     if (existingCategory) {
       throw new AppError("Category already exists", 409);
@@ -76,15 +88,17 @@ export const createCategory = async (
       }
     }
 
-    const categoryData = {
+    const now = new Date();
+    const categoryData: Category = {
       name: name.trim(),
-      slug,
-      description: description?.trim() ?? "",
-      image: image ?? "",
+      slug: normalizedSlug,
+      description: description.trim(),
+      image: image.trim(),
       parentId: parentObjectId,
       isActive: true,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      ...(adminId ? { createdBy: adminId } : {}),
+      createdAt: now,
+      updatedAt: now,
     };
 
     const result = await collections.categories.insertOne(categoryData);
@@ -123,6 +137,96 @@ export const getAllCategories = async (
   }
 };
 
+export const getAdminCategories = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const querySource = (res.locals.validated?.query ?? req.query) as {
+      search?: string;
+      isActive?: string;
+      page?: number | string;
+      limit?: number | string;
+    };
+
+    const filter: Filter<Category> = {};
+
+    if (typeof querySource.isActive === "string") {
+      if (querySource.isActive === "true") {
+        filter.isActive = true;
+      } else if (querySource.isActive === "false") {
+        filter.isActive = false;
+      }
+    }
+
+    if (
+      typeof querySource.search === "string" &&
+      querySource.search.trim().length > 0
+    ) {
+      const escaped = escapeRegex(querySource.search.trim());
+      filter.$or = [
+        { name: { $regex: escaped, $options: "i" } },
+        { slug: { $regex: escaped, $options: "i" } },
+      ];
+    }
+
+    const page = Math.max(1, Number(querySource.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(querySource.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    const [categories, total] = await Promise.all([
+      collections.categories
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      collections.categories.countDocuments(filter),
+    ]);
+
+    sendResponse(res, 200, {
+      success: true,
+      message: "Admin categories retrieved successfully",
+      data: {
+        categories,
+        pagination: {
+          total,
+          page,
+          limit,
+          totalPages: Math.ceil(total / limit),
+        },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAdminCategoryDetails = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const categoryId = parseObjectId(req.params.id, "category ID");
+
+    const category = await collections.categories.findOne({ _id: categoryId });
+
+    if (!category) {
+      throw new AppError("Category not found", 404);
+    }
+
+    sendResponse(res, 200, {
+      success: true,
+      message: "Category retrieved successfully",
+      data: category,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const updateCategory = async (
   req: Request,
   res: Response,
@@ -130,29 +234,38 @@ export const updateCategory = async (
 ): Promise<void> => {
   try {
     const categoryId = parseObjectId(req.params.id, "category ID");
-    const { name, description, image, parentId } = req.body as {
-      name?: string;
-      description?: string;
-      image?: string;
-      parentId?: string | null;
-    };
+    const { name, slug, description, image, parentId, isActive } =
+      req.body as {
+        name?: string;
+        slug?: string;
+        description?: string;
+        image?: string;
+        parentId?: string | null;
+        isActive?: boolean;
+      };
 
-    const updateData: Record<string, unknown> = {};
+    const updateData: Partial<Category> = {};
 
     if (name !== undefined) {
-      const slug = toSlug(name);
+      updateData.name = name.trim();
+    }
+
+    if (slug !== undefined || name !== undefined) {
+      const nextSlug =
+        slug !== undefined
+          ? toSlug(slug, "slug")
+          : toSlug(name as string, "name");
 
       const existingCategory = await collections.categories.findOne({
-        slug,
+        slug: nextSlug,
         _id: { $ne: categoryId },
       });
 
       if (existingCategory) {
-        throw new AppError("Category name already exists", 409);
+        throw new AppError("Category slug already exists", 409);
       }
 
-      updateData.name = name.trim();
-      updateData.slug = slug;
+      updateData.slug = nextSlug;
     }
 
     if (description !== undefined) {
@@ -160,7 +273,11 @@ export const updateCategory = async (
     }
 
     if (image !== undefined) {
-      updateData.image = image;
+      updateData.image = image.trim();
+    }
+
+    if (isActive !== undefined) {
+      updateData.isActive = isActive;
     }
 
     if (parentId !== undefined) {
@@ -220,23 +337,36 @@ export const deleteCategory = async (
   try {
     const categoryId = parseObjectId(req.params.id, "category ID");
 
-    const result = await collections.categories.updateOne(
-      { _id: categoryId, isActive: true },
-      {
-        $set: {
-          isActive: false,
-          updatedAt: new Date(),
-        },
-      }
-    );
+    const category = await collections.categories.findOne({ _id: categoryId });
 
-    if (result.matchedCount === 0) {
-      throw new AppError("Active category not found", 404);
+    if (!category) {
+      throw new AppError("Category not found", 404);
+    }
+
+    const [childCount, productCount] = await Promise.all([
+      collections.categories.countDocuments({ parentId: categoryId }),
+      collections.products.countDocuments({
+        categoryId,
+        status: { $ne: "deleted" },
+      }),
+    ]);
+
+    if (childCount > 0 || productCount > 0) {
+      throw new AppError(
+        "Cannot delete category while subcategories or products use it",
+        400
+      );
+    }
+
+    const result = await collections.categories.deleteOne({ _id: categoryId });
+
+    if (result.deletedCount !== 1) {
+      throw new AppError("Category not found", 404);
     }
 
     sendResponse(res, 200, {
       success: true,
-      message: "Category deactivated successfully",
+      message: "Category deleted successfully",
     });
   } catch (error) {
     next(error);

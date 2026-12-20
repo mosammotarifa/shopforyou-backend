@@ -99,6 +99,27 @@ export const createIndexes = async (): Promise<void> => {
       },
     }
   );
+  await collections.payments.createIndex(
+    { stripeSessionId: 1 },
+    {
+      unique: true,
+      partialFilterExpression: {
+        stripeSessionId: { $type: "string" },
+      },
+    }
+  );
+  await collections.payments.createIndex({
+    stripeCustomerId: 1,
+  });
+  await collections.payments.createIndex(
+    { stripePaymentIntentId: 1 },
+    {
+      unique: true,
+      partialFilterExpression: {
+        stripePaymentIntentId: { $type: "string" },
+      },
+    }
+  );
 
   // Shipments
   await collections.shipments.createIndex({ subOrderId: 1 });
@@ -175,6 +196,30 @@ export const createIndexes = async (): Promise<void> => {
     status: 1,
     createdAt: -1,
   });
+  await collections.refunds.createIndex(
+    { refundTransactionId: 1 },
+    {
+      unique: true,
+      partialFilterExpression: {
+        refundTransactionId: { $type: "string" },
+      },
+    }
+  );
+  await collections.refunds.createIndex(
+    { gatewayRefundId: 1 },
+    {
+      unique: true,
+      partialFilterExpression: {
+        gatewayRefundId: { $type: "string" },
+      },
+    }
+  );
+
+  // Stripe webhook idempotency events
+  await collections.webhookEvents.createIndex(
+    { eventId: 1 },
+    { unique: true }
+  );
 
   console.log("MongoDB indexes created successfully");
 };

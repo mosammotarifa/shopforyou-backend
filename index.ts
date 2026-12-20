@@ -9,6 +9,7 @@ import userRoutes from "./routes/user.routes.js";
 import storeRoutes from "./routes/store.routes.js";
 import adminStoreRoutes from "./routes/admin-store.routes.js";
 import adminProductRoutes from "./routes/admin-product.routes.js";
+import adminCategoryRoutes from "./routes/admin-category.routes.js";
 import categoryRoutes from "./routes/category.routes.js";
 import cartRoutes from "./routes/cart.routes.js";
 import wishlistRoutes from "./routes/wishlist.routes.js";
@@ -41,6 +42,12 @@ app.use(
   })
 );
 
+// Raw body is required before express.json() for Stripe webhook signature verification
+app.use(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" })
+);
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -57,6 +64,7 @@ app.use("/api/users", userRoutes);
 app.use("/api/stores", storeRoutes);
 app.use("/api/admin/stores", adminStoreRoutes);
 app.use("/api/admin/products", adminProductRoutes);
+app.use("/api/admin/categories", adminCategoryRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/cart", cartRoutes);

@@ -33,8 +33,9 @@ export const requestRefund = async (
 
   try {
     const customerId = (req as AuthenticatedRequest).user.id;
-    const { orderId, amount, reason } = req.body as {
+    const { orderId, type, amount, reason } = req.body as {
       orderId: string;
+      type?: "full" | "partial";
       amount?: number;
       reason: string;
     };
@@ -98,9 +99,20 @@ export const requestRefund = async (
         );
       }
 
-      const refundAmount = amount ?? availableAmount;
+      const refundAmount = type === "full" ? availableAmount : (amount ?? availableAmount);
 
-      if (refundAmount <= 0 || refundAmount > availableAmount) {
+      if (type === "full" && amount !== undefined && amount !== availableAmount) {
+        throw new AppError(
+          `Full refund amount must match available balance (${availableAmount})`,
+          400,
+        );
+      }
+
+      if (
+        !Number.isSafeInteger(refundAmount) ||
+        refundAmount <= 0 ||
+        refundAmount > availableAmount
+      ) {
         throw new AppError(
           `Requested refund amount exceeds available balance (${availableAmount})`,
           400,

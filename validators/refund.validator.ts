@@ -2,15 +2,21 @@ import { z } from "zod";
 import { objectIdString } from "./common.validator.js";
 
 export const requestRefundSchema = z.object({
-  body: z.object({
-    orderId: objectIdString("order ID"),
-    amount: z.number().int().positive().optional(),
-    reason: z
-      .string()
-      .trim()
-      .min(5, "Reason must be at least 5 characters")
-      .max(500),
-  }),
+  body: z
+    .object({
+      orderId: objectIdString("order ID"),
+      type: z.enum(["full", "partial"]).optional(),
+      amount: z.number().int().positive().optional(),
+      reason: z
+        .string()
+        .trim()
+        .min(5, "Reason must be at least 5 characters")
+        .max(500),
+    })
+    .refine((data) => data.type !== "partial" || data.amount !== undefined, {
+      message: "Amount is required for partial refunds",
+      path: ["amount"],
+    }),
   params: z.object({}).optional(),
   query: z.object({}).optional(),
 });

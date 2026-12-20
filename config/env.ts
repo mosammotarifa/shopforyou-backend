@@ -14,7 +14,7 @@ export const env = {
   BETTER_AUTH_URL:
     process.env.BETTER_AUTH_URL ||
     `http://localhost:${Number(process.env.PORT) || 5000}`,
-  SSLCOMMERZ_STORE_ID: process.env.SSLCOMMERZ_STORE_ID || "",
-  SSLCOMMERZ_STORE_PASSWORD: process.env.SSLCOMMERZ_STORE_PASSWORD || "",
-  SSLCOMMERZ_IS_LIVE: process.env.SSLCOMMERZ_IS_LIVE === "true",
+  STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY || "",
+  STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET || "",
+  STRIPE_CURRENCY: (process.env.STRIPE_CURRENCY || "bdt").toLowerCase(),
 };

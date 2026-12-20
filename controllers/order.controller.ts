@@ -547,6 +547,17 @@ export const cancelMyOrder = async (
         },
         { session },
       );
+
+      await collections.payments.updateMany(
+        { orderId, status: "pending" },
+        {
+          $set: {
+            status: "failed",
+            updatedAt: now,
+          },
+        },
+        { session },
+      );
     });
 
     res.status(200).json({

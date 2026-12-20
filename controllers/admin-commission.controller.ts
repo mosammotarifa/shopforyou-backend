@@ -51,6 +51,10 @@ export const getAllCommissions = async (
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
     const skip = (page - 1) * limit;
 
+    const summaryMatch = filter.status
+      ? filter
+      : { ...filter, status: { $ne: "cancelled" as const } };
+
     const [commissions, total, summaryResult] = await Promise.all([
       collections.commissions
         .find(filter)
@@ -68,7 +72,7 @@ export const getAllCommissions = async (
           totalCommissionAmount: number;
           totalSellerEarning: number;
         }>([
-          { $match: filter },
+          { $match: summaryMatch },
           {
             $group: {
               _id: null,

@@ -2,11 +2,9 @@ import { Router } from "express";
 import {
   getMyPayments,
   getPaymentStatus,
+  handleStripeWebhook,
   initiatePayment,
-  paymentCancel,
-  paymentFail,
-  paymentIPN,
-  paymentSuccess,
+  verifyStripeSession,
 } from "../controllers/payment.controller.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
 import { authorizeRoles } from "../middlewares/role.middleware.js";
@@ -14,33 +12,46 @@ import { validate } from "../middlewares/validate.middleware.js";
 import {
   initiatePaymentSchema,
   paymentIdSchema,
+  paymentQuerySchema,
+  verifyStripeSessionSchema,
 } from "../validators/payment.validator.js";
 
 const router = Router();
 
-// Public gateway callbacks
-router.post("/success", paymentSuccess);
-router.post("/fail", paymentFail);
-router.post("/cancel", paymentCancel);
-router.post("/ipn", paymentIPN);
+// Public Stripe webhook endpoint (expects raw Buffer body configured in index.ts)
+router.post("/webhook", handleStripeWebhook);
 
-// Customer payment initiation & history
+// Customer payment endpoints
 router.post(
   "/initiate",
   requireAuth,
   authorizeRoles("customer"),
   validate(initiatePaymentSchema),
-  initiatePayment
+  initiatePayment,
 );
 
-router.get("/", requireAuth, authorizeRoles("customer"), getMyPayments);
+router.post(
+  "/verify-session",
+  requireAuth,
+  authorizeRoles("customer"),
+  validate(verifyStripeSessionSchema),
+  verifyStripeSession,
+);
+
+router.get(
+  "/",
+  requireAuth,
+  authorizeRoles("customer"),
+  validate(paymentQuerySchema),
+  getMyPayments,
+);
 
 router.get(
   "/:id",
   requireAuth,
   authorizeRoles("customer"),
   validate(paymentIdSchema),
-  getPaymentStatus
+  getPaymentStatus,
 );
 
 export default router;

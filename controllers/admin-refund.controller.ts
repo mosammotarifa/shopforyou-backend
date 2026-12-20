@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
-import { type ClientSession, ObjectId } from "mongodb";
+import { ObjectId } from "mongodb";
 import { client } from "../config/db.js";
 import { collections } from "../config/collection.js";
 import { AuthenticatedRequest } from "../middlewares/auth.middleware.js";
 import {
-  checkSSLCommerzRefundStatus,
-  initiateSSLCommerzRefund,
-} from "../services/sslcommerz-refund.service.js";
+  completeRefundRecord,
+  failRefundRecord,
+  releaseReservedRefundAmount,
+} from "../services/refund.service.js";
+import {
+  createStripeRefund,
+  retrieveStripeRefund,
+} from "../services/stripe.service.js";
 import type { Refund, RefundStatus } from "../types/refund.types.js";
 import { AppError } from "../utils/app-error.js";
 import { sendResponse } from "../utils/api-response.js";
@@ -29,84 +34,6 @@ const ALLOWED_REFUND_TRANSITIONS: Record<RefundStatus, RefundStatus[]> = {
   rejected: [],
   completed: [],
   failed: [],
-};
-
-const releaseReservedRefundAmount = async (
-  paymentId: ObjectId,
-  amount: number,
-  now: Date,
-  session: ClientSession,
-): Promise<void> => {
-  const releaseResult = await collections.payments.updateOne(
-    {
-      _id: paymentId,
-      refundPendingAmount: { $gte: amount },
-    },
-    {
-      $inc: { refundPendingAmount: -amount },
-      $set: { updatedAt: now },
-    },
-    { session },
-  );
-
-  if (releaseResult.modifiedCount !== 1) {
-    throw new AppError("Failed to release reserved refund amount", 409);
-  }
-};
-
-const finalizeCompletedRefundAmount = async (
-  paymentId: ObjectId,
-  amount: number,
-  now: Date,
-  session: ClientSession,
-): Promise<void> => {
-  const payment = await collections.payments.findOne(
-    {
-      _id: paymentId,
-      refundPendingAmount: { $gte: amount },
-    },
-    { session },
-  );
-
-  if (!payment) {
-    throw new AppError("Reserved payment balance not found", 409);
-  }
-
-  const nextRefundedAmount = (payment.refundedAmount ?? 0) + amount;
-  const isFullyRefunded = nextRefundedAmount >= payment.amount;
-
-  const completeResult = await collections.payments.updateOne(
-    {
-      _id: payment._id,
-      refundPendingAmount: { $gte: amount },
-    },
-    {
-      $inc: {
-        refundPendingAmount: -amount,
-        refundedAmount: amount,
-      },
-      $set: {
-        ...(isFullyRefunded && { status: "refunded" }),
-        updatedAt: now,
-      },
-    },
-    { session },
-  );
-
-  if (completeResult.modifiedCount !== 1) {
-    throw new AppError("Failed to finalize refunded payment amount", 409);
-  }
-
-  await collections.orders.updateOne(
-    { _id: payment.orderId },
-    {
-      $set: {
-        paymentStatus: isFullyRefunded ? "refunded" : "partially_refunded",
-        updatedAt: now,
-      },
-    },
-    { session },
-  );
 };
 
 export const getAllRefunds = async (
@@ -256,14 +183,14 @@ const submitRefundToGateway = async (
     _id: existingRefund.paymentId,
   });
 
-  if (!payment || !payment.bankTransactionId) {
+  if (!payment || !payment.stripePaymentIntentId) {
     throw new AppError(
-      "Bank transaction ID is missing for this payment",
+      "Stripe PaymentIntent ID is missing for this payment",
       400,
     );
   }
 
-  // Save our unique refundTransactionId before contacting SSLCOMMERZ so retries never double-refund.
+  // Save our unique refundTransactionId before contacting Stripe so retries use the same idempotency key.
   const refundTransactionId =
     existingRefund.refundTransactionId ??
     `RF-${existingRefund._id.toHexString().slice(-8)}-${randomUUID().slice(0, 8)}`;
@@ -291,8 +218,9 @@ const submitRefundToGateway = async (
   }
 
   try {
-    const gatewayResult = await initiateSSLCommerzRefund({
-      bankTransactionId: payment.bankTransactionId,
+    const gatewayResult = await createStripeRefund({
+      paymentIntentId: payment.stripePaymentIntentId,
+      refundId: lockedRefund._id.toHexString(),
       refundTransactionId,
       amount: lockedRefund.amount,
       reason: lockedRefund.reason,
@@ -300,12 +228,31 @@ const submitRefundToGateway = async (
 
     const gatewayStatus = (gatewayResult.status ?? "").trim().toLowerCase();
 
-    if (gatewayStatus === "success" && gatewayResult.refund_ref_id) {
+    if (gatewayStatus === "succeeded") {
+      const completedRefund = await completeRefundRecord({
+        refundId: lockedRefund._id,
+        expectedStatuses: ["processing"],
+        gatewayRefundId: gatewayResult.id,
+      });
+
+      if (!completedRefund) {
+        throw new AppError("Refund status could not be finalized", 409);
+      }
+
+      sendResponse(res, 200, {
+        success: true,
+        message: "Refund approved and completed via Stripe",
+        data: completedRefund,
+      });
+      return;
+    }
+
+    if (gatewayStatus === "pending" || gatewayStatus === "requires_action") {
       const updated = await collections.refunds.findOneAndUpdate(
         { _id: lockedRefund._id, status: "processing" },
         {
           $set: {
-            gatewayRefundId: gatewayResult.refund_ref_id,
+            gatewayRefundId: gatewayResult.id,
             updatedAt: new Date(),
           },
         },
@@ -315,14 +262,14 @@ const submitRefundToGateway = async (
       sendResponse(res, 200, {
         success: true,
         message:
-          "Refund approved and initiated with SSLCOMMERZ. Verify status before completion.",
+          "Refund approved and initiated with Stripe. Verify status before completion.",
         data: updated,
       });
       return;
     }
 
     const failureMessage =
-      gatewayResult.errorReason || "SSLCOMMERZ rejected the refund request";
+      gatewayResult.failure_reason || "Stripe rejected the refund request";
     const failedRefund = await markGatewayRefundFailed(
       lockedRefund,
       failureMessage,
@@ -337,7 +284,7 @@ const submitRefundToGateway = async (
     const failureMessage =
       gatewayError instanceof Error
         ? gatewayError.message
-        : "SSLCOMMERZ refund request failed";
+        : "Stripe refund request failed";
     await collections.refunds.updateOne(
       { _id: lockedRefund._id, status: "processing" },
       {
@@ -532,19 +479,19 @@ const syncRefundWithGateway = async (
 
   let checked;
   try {
-    checked = await checkSSLCommerzRefundStatus(refund.gatewayRefundId);
+    checked = await retrieveStripeRefund(refund.gatewayRefundId);
   } catch (gatewayError) {
     const failureMessage =
       gatewayError instanceof Error
         ? gatewayError.message
-        : "SSLCOMMERZ refund status query failed";
+        : "Stripe refund status query failed";
     throw new AppError(failureMessage, 502);
   }
 
   if (checked.outcome === "processing") {
     sendResponse(res, 200, {
       success: true,
-      message: "Refund is still being processed by SSLCOMMERZ",
+      message: "Refund is still being processed by Stripe",
       data: {
         refund,
         gatewayStatus: checked.gatewayStatus,
@@ -553,72 +500,23 @@ const syncRefundWithGateway = async (
     return;
   }
 
-  const session = client.startSession();
-  let updatedRefund: Refund | null = null;
+  const updatedRefund =
+    checked.outcome === "completed"
+      ? await completeRefundRecord({
+          refundId: refund._id,
+          expectedStatuses: ["processing"],
+          adminNote,
+        })
+      : await failRefundRecord({
+          refundId: refund._id,
+          expectedStatuses: ["processing"],
+          failureReason:
+            checked.errorReason || `Stripe refund ${checked.gatewayStatus}`,
+          adminNote,
+        });
 
-  try {
-    await session.withTransaction(async () => {
-      const now = new Date();
-
-      if (checked.outcome === "completed") {
-        const updated = await collections.refunds.findOneAndUpdate(
-          { _id: refund._id, status: "processing" },
-          {
-            $set: {
-              status: "completed",
-              ...(adminNote !== undefined && { adminNote: adminNote.trim() }),
-              completedAt: now,
-              updatedAt: now,
-            },
-          },
-          { returnDocument: "after", session },
-        );
-
-        if (!updated) {
-          throw new AppError("Refund status could not be finalized", 409);
-        }
-
-        await finalizeCompletedRefundAmount(
-          refund.paymentId,
-          refund.amount,
-          now,
-          session,
-        );
-
-        updatedRefund = updated;
-      } else {
-        const failureMessage =
-          checked.errorReason || `SSLCOMMERZ refund ${checked.gatewayStatus}`;
-
-        const updated = await collections.refunds.findOneAndUpdate(
-          { _id: refund._id, status: "processing" },
-          {
-            $set: {
-              status: "failed",
-              ...(adminNote !== undefined && { adminNote: adminNote.trim() }),
-              failureReason: failureMessage,
-              updatedAt: now,
-            },
-          },
-          { returnDocument: "after", session },
-        );
-
-        if (!updated) {
-          throw new AppError("Refund status could not be updated", 409);
-        }
-
-        await releaseReservedRefundAmount(
-          refund.paymentId,
-          refund.amount,
-          now,
-          session,
-        );
-
-        updatedRefund = updated;
-      }
-    });
-  } finally {
-    await session.endSession();
+  if (!updatedRefund) {
+    throw new AppError("Refund status could not be updated", 409);
   }
 
   sendResponse(res, 200, {

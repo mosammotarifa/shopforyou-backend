@@ -41,6 +41,10 @@ export interface Order {
   discount: number;
   couponCode?: string;
   totalAmount: number;
+  paymentId?: ObjectId;
+  stripeCustomerId?: string | null;
+  stripeSessionId?: string | null;
+  stripePaymentIntentId?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }

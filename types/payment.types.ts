@@ -1,4 +1,3 @@
-
 import { ObjectId } from "mongodb";
 
 export type PaymentMethod = "cod" | "online";
@@ -8,6 +7,8 @@ export type PaymentStatus =
   | "paid"
   | "failed"
   | "refunded";
+
+export type PaymentGateway = "stripe";
 
 export interface Payment {
   _id: ObjectId;
@@ -20,11 +21,13 @@ export interface Payment {
   amount: number;
   refundedAmount: number;
   refundPendingAmount: number;
-  currency: "BDT";
+  currency: string;
 
   transactionId: string | null;
-  bankTransactionId: string | null;
-  gateway: string | null;
+  stripeCustomerId: string | null;
+  stripeSessionId: string | null;
+  stripePaymentIntentId: string | null;
+  gateway: PaymentGateway | null;
   gatewayResponse?: Record<string, unknown>;
 
   paidAt: Date | null;
