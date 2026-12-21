@@ -38,6 +38,7 @@ import {
   refundQuerySchema,
   requestRefundSchema,
 } from "../validators/refund.validator.js";
+import { createStoreSchema } from "../validators/store.validator.js";
 import { sellerCommissionQuerySchema } from "../validators/admin-commission.validator.js";
 import { updateShipmentStatusSchema } from "../validators/shipment.validator.js";
 import {
@@ -140,6 +141,9 @@ const buildTestServer = async (): Promise<{ server: Server; baseUrl: string }> =
     }
   );
   app.post("/refunds", validate(requestRefundSchema), (req, res) => {
+    res.status(201).json({ success: true, body: req.body });
+  });
+  app.post("/stores", validate(createStoreSchema), (req, res) => {
     res.status(201).json({ success: true, body: req.body });
   });
   app.get("/refunds", validate(refundQuerySchema), (_req, res) => {
@@ -473,6 +477,29 @@ describe("API validation, permissions, and error hardening", () => {
       }),
     });
     assert.equal(validPartialRefund.status, 201);
+
+    const storeWithoutEmailPhone = await fetch(`${baseUrl}/stores`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "My Demo Store",
+        description: "Selling quality handmade accessories online",
+        address: "House 12, Road 5, Dhanmondi, Dhaka",
+      }),
+    });
+    assert.equal(storeWithoutEmailPhone.status, 201);
+
+    const storeInvalidEmail = await fetch(`${baseUrl}/stores`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "My Demo Store",
+        description: "Selling quality handmade accessories online",
+        address: "House 12, Road 5, Dhanmondi, Dhaka",
+        email: "not-an-email",
+      }),
+    });
+    assert.equal(storeInvalidEmail.status, 400);
 
     const badPaymentQuery = await fetch(`${baseUrl}/payments?status=unknown`);
     assert.equal(badPaymentQuery.status, 400);

@@ -23,7 +23,19 @@ export const createStore = async (
     }
 
     const { name, description, email, phone, address, logo, banner } =
-      req.body;
+      req.body as {
+        name: string;
+        description: string;
+        email?: string;
+        phone?: string;
+        address: string;
+        logo?: string;
+        banner?: string;
+      };
+
+    const resolvedEmail = email?.trim() || user.email;
+    const resolvedPhone =
+      phone?.trim() || (typeof user.phone === "string" ? user.phone.trim() : "");
 
     const baseSlug = name
       .toLowerCase()
@@ -42,8 +54,8 @@ export const createStore = async (
       name: name.trim(),
       slug,
       description,
-      email,
-      phone,
+      email: resolvedEmail,
+      phone: resolvedPhone,
       address,
       logo,
       banner,
